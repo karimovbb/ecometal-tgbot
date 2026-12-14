@@ -1,0 +1,12 @@
+{
+  "black_metal": 3600,
+  "cast_iron": 2800,
+  "copper": 105000,
+  "brass": 55000,
+  "aluminium": 18000,
+  "stainless": 22000,
+  "cable": 65000,
+  "tin": 2500,
+  "radiator": 65000,
+  "other": 0
+}

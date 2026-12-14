@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
+if (fs.existsSync(path.join(ROOT, ".env"))) process.loadEnvFile(path.join(ROOT, ".env"));
 const WEB_ROOT = path.join(ROOT, "web");
 const DATA_ROOT = path.join(ROOT, "data");
 const APPLICATIONS_ROOT = path.join(DATA_ROOT, "applications");
@@ -15,6 +16,9 @@ const WEB_APP_URL = process.env.WEB_APP_URL || "";
 const ADMIN_IDS = new Set((process.env.ADMIN_IDS || "").split(",").map((item) => item.trim()).filter(Boolean));
 const ALLOW_DEV_AUTH = process.env.ALLOW_DEV_AUTH === "true";
 const PRICE_FILE = path.join(DATA_ROOT, "prices.json");
+const requestsByIp = new Map();
+const MAX_BODY = 27 * 1024 * 1024;
+const MAX_PHOTO = 5 * 1024 * 1024;
 
 fs.mkdirSync(APPLICATIONS_ROOT, { recursive: true });
 
@@ -65,9 +69,9 @@ function escapeHtml(value = "") { return String(value).replace(/[&<>]/g, (char) 
 function metalLabel(key, lang = "ru") { return METAL_LABELS[key]?.[normalizeLang(lang)] || key; }
 
 function priceText(lang = "ru") {
-  const prices = loadPrices();
-  const items = Object.keys(METAL_LABELS).filter((key) => key !== "other").map((key) => `${metalLabel(key, lang)} — ${formatMoney(prices[key])} UZS`).join("\n");
-  return TEXT[normalizeLang(lang)].prices.replace("{items}", items);
+  return normalizeLang(lang) === "uz"
+    ? "Metall rasmini, taxminiy vaznini va manzilingizni yuboring. Menejer joriy narxni alohida aytadi."
+    : "Отправьте фото металла, примерный вес и адрес. Менеджер назовёт актуальную цену индивидуально.";
 }
 
 function parseMultipart(body, boundary) {
@@ -102,7 +106,12 @@ function parseMultipart(body, boundary) {
 
 async function readBody(request) {
   const chunks = [];
-  for await (const chunk of request) chunks.push(chunk);
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > MAX_BODY) throw Object.assign(new Error("Request too large"), { statusCode: 413 });
+    chunks.push(chunk);
+  }
   return Buffer.concat(chunks);
 }
 
@@ -117,7 +126,9 @@ function verifyInitData(initData) {
   const secretKey = crypto.createHmac("sha256", "WebAppData").update(BOT_TOKEN).digest();
   const calculatedHash = crypto.createHmac("sha256", secretKey).update(dataCheckString).digest("hex");
   if (receivedHash.length !== calculatedHash.length || !crypto.timingSafeEqual(Buffer.from(calculatedHash), Buffer.from(receivedHash))) return null;
-  try { return JSON.parse(params.get("user") || "{}"); } catch { return null; }
+  const authDate = Number(params.get("auth_date"));
+  if (!Number.isSafeInteger(authDate) || Math.abs(Date.now() / 1000 - authDate) > 86400) return null;
+  try { const user = JSON.parse(params.get("user") || "{}"); return Number.isSafeInteger(user.id) && user.id > 0 ? user : null; } catch { return null; }
 }
 
 async function telegram(method, payload = {}) {
@@ -146,7 +157,7 @@ function applicationMessage(app) {
     `📍 ${escapeHtml(app.address)}`,
     `♻️ ${escapeHtml(metalLabel(app.metalType, "ru"))}`,
     `⚖️ ${escapeHtml(app.weight)} кг`,
-    `📅 ${escapeHtml(app.date)} ${escapeHtml(app.time)}`,
+    app.date || app.time ? `📅 ${escapeHtml(app.date)} ${escapeHtml(app.time)}` : "",
     app.comment ? `💬 ${escapeHtml(app.comment)}` : "",
     `🌐 ${app.lang === "uz" ? "UZ" : "RU"}`
   ].filter(Boolean).join("\n");
@@ -162,41 +173,61 @@ async function notifyManagers(app, files) {
   const replyMarkup = statusKeyboard(app.id);
   if (files.length) {
     await telegramMultipart("sendPhoto", { chat_id: MANAGER_GROUP_ID, caption: applicationMessage(app), parse_mode: "HTML", reply_markup: replyMarkup }, { ...files[0], field: "photo" });
-    for (const file of files.slice(1)) await telegramMultipart("sendPhoto", { chat_id: MANAGER_GROUP_ID, caption: `Фото к заявке #${app.id}` }, { ...file, field: "photo" });
+    for (const file of files.slice(1)) try {
+      await telegramMultipart("sendPhoto", { chat_id: MANAGER_GROUP_ID, caption: `Фото к заявке #${app.id}` }, { ...file, field: "photo" });
+    } catch (error) { console.error("Additional photo delivery:", app.id, error); }
   } else await telegram("sendMessage", { chat_id: MANAGER_GROUP_ID, text: applicationMessage(app), parse_mode: "HTML", reply_markup: replyMarkup });
 }
 
 async function createApplication(parsed) {
   const { fields, files } = parsed;
+  if (!BOT_TOKEN || !MANAGER_GROUP_ID) throw Object.assign(new Error("Bot is not configured"), { statusCode: 503 });
   const user = verifyInitData(fields.initData);
   if (!user) throw Object.assign(new Error("Telegram authorization failed"), { statusCode: 401 });
-  const required = ["name", "phone", "address", "metalType", "weight", "date", "time"];
+  const required = ["name", "phone", "address", "metalType", "weight"];
   const missing = required.filter((key) => !fields[key]);
   if (missing.length) throw Object.assign(new Error(`Missing fields: ${missing.join(", ")}`), { statusCode: 400 });
-  if (files.length > 5) throw Object.assign(new Error("Maximum 5 photos"), { statusCode: 400 });
+  if (!Object.hasOwn(METAL_LABELS, fields.metalType) || !/^\+998\d{9}$/.test(fields.phone.replace(/[\s()-]/g, "")) ||
+      !Number.isFinite(Number(fields.weight)) || Number(fields.weight) <= 0 ||
+      fields.name.length > 80 || fields.address.length > 300 || (fields.comment || "").length > 1000)
+    throw Object.assign(new Error("Invalid application fields"), { statusCode: 400 });
+  if (files.length < 1 || files.length > 5) throw Object.assign(new Error("Choose 1 to 5 photos"), { statusCode: 400 });
+  for (const file of files) {
+    const signature = file.contentType === "image/jpeg" ? file.content.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))
+      : file.contentType === "image/png" ? file.content.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+      : file.contentType === "image/webp" ? file.content.subarray(0, 4).toString() === "RIFF" && file.content.subarray(8, 12).toString() === "WEBP"
+      : false;
+    if (file.name !== "photos" || file.content.length > MAX_PHOTO || !signature)
+      throw Object.assign(new Error("Unsupported or oversized photo"), { statusCode: 400 });
+  }
   const id = `${Date.now().toString(36).toUpperCase()}${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
-  const app = { id, ...Object.fromEntries(required.map((key) => [key, fields[key]])), comment: fields.comment || "", lang: normalizeLang(fields.lang), telegramUserId: user.id || null, username: user.username || "", status: "new", createdAt: new Date().toISOString(), photoCount: files.length };
-  fs.writeFileSync(path.join(APPLICATIONS_ROOT, `${id}.json`), JSON.stringify(app, null, 2), "utf8");
+  const app = { id, ...Object.fromEntries(required.map((key) => [key, fields[key]])), date: fields.date || "", time: fields.time || "", comment: fields.comment || "", lang: normalizeLang(fields.lang), telegramUserId: user.id || null, username: user.username || "", status: "new", createdAt: new Date().toISOString(), photoCount: files.length };
+  const appFile = path.join(APPLICATIONS_ROOT, `${id}.json`);
+  fs.writeFileSync(appFile, JSON.stringify(app, null, 2), "utf8");
   await notifyManagers(app, files);
-  if (app.telegramUserId) await telegram("sendMessage", { chat_id: app.telegramUserId, text: TEXT[app.lang].received.replace("{id}", app.id) });
+  app.status = "delivered";
+  fs.writeFileSync(appFile, JSON.stringify(app, null, 2), "utf8");
+  if (app.telegramUserId) try {
+    await telegram("sendMessage", { chat_id: app.telegramUserId, text: TEXT[app.lang].received.replace("{id}", app.id) });
+  } catch (error) { console.error("Client notification:", error); }
   return app;
 }
 
 async function handleApplication(request, response) {
   const contentType = request.headers["content-type"] || "";
-  const boundary = contentType.match(/boundary=([^;]+)/i)?.[1];
+  const boundary = contentType.match(/^multipart\/form-data;.*boundary="?([^";]+)"?/i)?.[1];
   if (!boundary) return sendJson(response, 400, { error: "multipart/form-data is required" });
   try {
     const parsed = parseMultipart(await readBody(request), boundary);
     const app = await createApplication(parsed);
-    sendJson(response, 201, { ok: true, id: app.id, estimate: Number(loadPrices()[app.metalType] || 0) * Number(app.weight) });
+    sendJson(response, 201, { ok: true, id: app.id });
   } catch (error) {
     console.error(error);
     sendJson(response, error.statusCode || 500, { error: error.message || "Internal server error" });
   }
 }
 
-function sendJson(response, status, payload) { response.writeHead(status, { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*" }); response.end(JSON.stringify(payload)); }
+function sendJson(response, status, payload) { response.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }); response.end(JSON.stringify(payload)); }
 function contentType(file) { return { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".svg": "image/svg+xml" }[path.extname(file).toLowerCase()] || "application/octet-stream"; }
 
 async function handleBotUpdate(update) {
@@ -204,7 +235,8 @@ async function handleBotUpdate(update) {
     const query = update.callback_query;
     const [action, id, status] = String(query.data || "").split("|");
     if (action !== "status") return;
-    if (ADMIN_IDS.size && !ADMIN_IDS.has(String(query.from.id))) return telegram("answerCallbackQuery", { callback_query_id: query.id, text: "Только для менеджеров", show_alert: true });
+    if (!ADMIN_IDS.has(String(query.from.id))) return telegram("answerCallbackQuery", { callback_query_id: query.id, text: "Только для менеджеров", show_alert: true });
+    if (!Object.hasOwn(TEXT.ru.status, status) || !/^[A-Z0-9]{8,24}$/.test(id)) return telegram("answerCallbackQuery", { callback_query_id: query.id, text: "Неверная команда", show_alert: true });
     const file = path.join(APPLICATIONS_ROOT, `${id}.json`);
     if (!fs.existsSync(file)) return telegram("answerCallbackQuery", { callback_query_id: query.id, text: "Заявка не найдена", show_alert: true });
     const app = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -226,13 +258,13 @@ async function handleBotUpdate(update) {
   }
   if (command === "/prices") return telegram("sendMessage", { chat_id: message.chat.id, text: priceText(lang) });
   if (command === "/setmenu") {
-    if (ADMIN_IDS.size && !ADMIN_IDS.has(String(message.from.id))) return telegram("sendMessage", { chat_id: message.chat.id, text: TEXT[lang].unauthorized });
+    if (!ADMIN_IDS.has(String(message.from.id))) return telegram("sendMessage", { chat_id: message.chat.id, text: TEXT[lang].unauthorized });
     if (!WEB_APP_URL) return telegram("sendMessage", { chat_id: message.chat.id, text: "WEB_APP_URL не настроен." });
     await telegram("setChatMenuButton", { chat_id: message.chat.id, menu_button: { type: "web_app", text: "EcoMetal", web_app: { url: WEB_APP_URL } } });
     return telegram("sendMessage", { chat_id: message.chat.id, text: "Кнопка Mini App установлена." });
   }
   if (command === "/setprice") {
-    if (ADMIN_IDS.size && !ADMIN_IDS.has(String(message.from.id))) return telegram("sendMessage", { chat_id: message.chat.id, text: TEXT[lang].unauthorized });
+    if (!ADMIN_IDS.has(String(message.from.id))) return telegram("sendMessage", { chat_id: message.chat.id, text: TEXT[lang].unauthorized });
     const [key, value] = args; const prices = loadPrices();
     if (!METAL_LABELS[key] || !Number.isFinite(Number(value))) return telegram("sendMessage", { chat_id: message.chat.id, text: `Формат: /setprice copper 110000\nКлючи: ${Object.keys(METAL_LABELS).join(", ")}` });
     prices[key] = Math.max(0, Math.round(Number(value))); savePrices(prices);
@@ -246,19 +278,27 @@ async function poll() {
   while (true) {
     try {
       const updates = await telegram("getUpdates", { offset, timeout: 25, allowed_updates: ["message", "callback_query"] });
-      for (const update of updates) { offset = update.update_id + 1; await handleBotUpdate(update); }
+      for (const update of updates) { await handleBotUpdate(update); offset = update.update_id + 1; }
     } catch (error) { console.error("Telegram polling:", error.message); await new Promise((resolve) => setTimeout(resolve, 3000)); }
   }
 }
 
 const server = http.createServer(async (request, response) => {
   const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
-  if (request.method === "OPTIONS") { response.writeHead(204, { "access-control-allow-origin": "*", "access-control-allow-methods": "POST, GET, OPTIONS", "access-control-allow-headers": "content-type" }); return response.end(); }
-  if (url.pathname === "/api/prices" && request.method === "GET") return sendJson(response, 200, { prices: loadPrices(), labels: METAL_LABELS, currency: "UZS" });
-  if (url.pathname === "/api/applications" && request.method === "POST") return handleApplication(request, response);
+  if (request.method === "OPTIONS") { response.writeHead(204); return response.end(); }
+  if (url.pathname === "/api/prices" && request.method === "GET") return sendJson(response, 200, { labels: METAL_LABELS, currency: "UZS" });
+  if (url.pathname === "/api/applications" && request.method === "POST") {
+    const ip = request.socket.remoteAddress || "unknown";
+    const now = Date.now();
+    const recent = (requestsByIp.get(ip) || []).filter((time) => now - time < 60000);
+    if (recent.length >= 10) return sendJson(response, 429, { error: "Too many requests" });
+    recent.push(now); requestsByIp.set(ip, recent);
+    if (requestsByIp.size > 10000) requestsByIp.clear();
+    return handleApplication(request, response);
+  }
   let file = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
   file = path.normalize(path.join(WEB_ROOT, file));
-  if (!file.startsWith(WEB_ROOT) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) return sendJson(response, 404, { error: "Not found" });
+  if (path.relative(WEB_ROOT, file).startsWith("..") || !fs.existsSync(file) || fs.statSync(file).isDirectory()) return sendJson(response, 404, { error: "Not found" });
   response.writeHead(200, { "content-type": contentType(file), "cache-control": "no-cache" });
   fs.createReadStream(file).pipe(response);
 });

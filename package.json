@@ -9,6 +9,6 @@
     "dev": "node --watch server.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=24"
   }
 }
